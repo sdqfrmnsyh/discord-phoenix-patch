@@ -2,7 +2,7 @@
   <img src="discord-phoenix.png" width="180" alt="Discord Phoenix logo">
 </p>
 
-# discord-phoenix-patch (Linux)
+# Discord Phoenix Patch (Linux)
 
 Bypass the Discord Phoenix access gate (native Rust client on Linux) and force the launcher to open Phoenix. No Wine needed — native ELF patch.
 
@@ -33,9 +33,6 @@ python3 patch_phoenix_linux.py --dry-run
 
 # Run the full automatic patch (recommended)
 ./patch.sh
-
-# Or step by step:
-./patch.sh          # does everything automatically
 ```
 
 ## After Patch
