@@ -1,10 +1,15 @@
 #!/bin/bash
 # discord-phoenix-patch launcher for Linux (fully automatic)
 # 1. Creates/updates launcher_settings.toml to distribution = "phoenix"
-# 2. Copies discord.png icon to config dir
-# 3. Opens Discord Canary and waits for update to complete (via log output)
-# 4. Closes Discord Canary
-# 5. Runs the binary patch (gate bypass + launcher config)
+# 2. Fixes handoff.toml (prevent Discord from switching back to app)
+# 3. Copies discord.png icon to config dir
+# 4. Copies libphoenix_patch.so to config dir
+# 5. Finds the latest Phoenix build directory
+# 6. Patches Discord .desktop shortcuts with LD_PRELOAD wrapper
+# 7. Launches Discord Phoenix with LD_PRELOAD
+#
+# The binary is NEVER modified on disk, so this patch survives Discord updates.
+
 set -e
 
 cd "$(dirname "$0")"
@@ -57,7 +62,29 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Step 1.5: Copy discord.png icon to config dir (if exists in project dir)
+# Step 1.5: Fix handoff.toml (prevent Discord from switching back to app)
+# ---------------------------------------------------------------------------
+HANDOFF_TOML="$CONFIG_DIR/install-state/handoff.toml"
+if [ -f "$HANDOFF_TOML" ]; then
+    echo "Checking launcher_settings.toml handoff.toml..."
+    if ! grep -q 'to = "phoenix"' "$HANDOFF_TOML"; then
+        echo "Fixing handoff.toml: distribution -> phoenix, trigger -> ''"
+        if [ ! -f "$HANDOFF_TOML.bak" ]; then
+            cp "$HANDOFF_TOML" "$HANDOFF_TOML.bak"
+            echo "  Backup created: $HANDOFF_TOML.bak"
+        fi
+        sed -i 's/to = "app"/to = "phoenix"/' "$HANDOFF_TOML"
+        sed -i 's/trigger = "access_gate_switch_back"/trigger = ""/' "$HANDOFF_TOML"
+        echo "  handoff.toml fixed"
+    else
+        echo "handoff.toml already ok"
+    fi
+else
+    echo "handoff.toml not found (will be created by Discord if needed)"
+fi
+
+# ---------------------------------------------------------------------------
+# Step 1.6: Copy discord.png icon to config dir (if exists in project dir)
 # ---------------------------------------------------------------------------
 if [ -f "$SCRIPT_DIR/discord.png" ]; then
     if [ ! -f "$CONFIG_DIR/discord.png" ]; then
@@ -70,94 +97,110 @@ if [ -f "$SCRIPT_DIR/discord.png" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Step 2: Open Discord Canary and wait for update to complete (via log output)
+# Step 1.7: Copy libphoenix_patch.so to config dir (if exists in project dir)
+# ---------------------------------------------------------------------------
+if [ -f "$SCRIPT_DIR/libphoenix_patch.so" ]; then
+    if [ ! -f "$CONFIG_DIR/libphoenix_patch.so" ]; then
+        echo "Copying libphoenix_patch.so to config dir..."
+        cp "$SCRIPT_DIR/libphoenix_patch.so" "$CONFIG_DIR/libphoenix_patch.so"
+        echo "  Copied to: $CONFIG_DIR/libphoenix_patch.so"
+    else
+        echo "libphoenix_patch.so already exists in config dir."
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Step 2: Find the latest Phoenix build (MUST be before patching .desktop)
 # ---------------------------------------------------------------------------
 echo ""
-echo "Opening Discord Canary to run Phoenix update..."
+echo "Finding Phoenix build..."
 
-# Try common commands to launch Discord Canary on Linux
-LAUNCH_CMD=""
-for cmd in discord-canary discord flatpak-run com.discordapp.DiscordCanary; do
-    if command -v "$cmd" >/dev/null 2>&1; then
-        LAUNCH_CMD="$cmd"
-        break
-    fi
-done
+PHOENIX_DIR=$(ls -d "$CONFIG_DIR"/phoenix-*/ 2>/dev/null | sort -V | tail -1)
 
-if [ -z "$LAUNCH_CMD" ]; then
-    echo "No command found to launch Discord Canary."
-    echo "Please open Discord Canary manually, wait for update to complete,"
-    echo "then close it and run: ./patch.sh --force"
+if [ -n "$PHOENIX_DIR" ] && [ -f "${PHOENIX_DIR}bin/discord-phoenix" ]; then
+    PHOENIX_BIN="${PHOENIX_DIR}bin/discord-phoenix"
+    echo "Phoenix build found: $(basename "$PHOENIX_DIR")"
+else
+    echo "ERROR: No Phoenix build found in $CONFIG_DIR"
+    echo "Please open Discord Canary once to download Phoenix, then run this again."
     exit 1
 fi
 
-echo "Launching: $LAUNCH_CMD"
-LOG_FILE="/tmp/discord-phoenix-patch-update.log"
-$LAUNCH_CMD > "$LOG_FILE" 2>&1 &
-DISCORD_PID=$!
+PATCH_LIB="$CONFIG_DIR/libphoenix_patch.so"
 
-# Wait until "Bootstrap complete" appears in log (max 180 seconds)
-echo "Waiting for Discord Canary update to complete..."
-WAITED=0
-UPDATED=0
-while [ $WAITED -lt 180 ]; do
-    # Check if Discord is still running
-    if ! kill -0 "$DISCORD_PID" 2>/dev/null; then
-        echo "Discord Canary already closed."
-        break
+if [ ! -f "$PATCH_LIB" ]; then
+    echo "ERROR: Patch library not found: $PATCH_LIB"
+    echo "Please compile it first: gcc -shared -fPIC -o libphoenix_patch.so patch_phoenix.c"
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Step 3: Patch Discord .desktop shortcuts with LD_PRELOAD
+# ---------------------------------------------------------------------------
+echo ""
+echo "Patching Discord .desktop shortcuts..."
+
+PHOENIX_BIN_ABS="$PHOENIX_BIN"
+PATCH_LIB_ABS="$CONFIG_DIR/libphoenix_patch.so"
+ICON_ABS="$CONFIG_DIR/discord.png"
+
+patch_desktop_file() {
+    local desktop_file="$1"
+    local backup="${desktop_file}.bak"
+
+    # Backup original if not already backed up
+    if [ ! -f "$backup" ]; then
+        cp "$desktop_file" "$backup" && echo "  Backup: $(basename "$desktop_file")"
     fi
 
-    # Check if "Bootstrap complete" appears in log
-    if grep -q "Bootstrap complete" "$LOG_FILE" 2>/dev/null; then
-        echo "Update complete: Bootstrap complete"
-        UPDATED=1
-        break
-    fi
+    # Create new .desktop content
+    cat > /tmp/discord_phoenix.desktop << EOF
+[Desktop Entry]
+Name=Discord Phoenix
+Exec=$SCRIPT_DIR/launch_phoenix.sh %u
+Icon=$ICON_ABS
+Type=Application
+Categories=Network;InstantMessaging;
+Comment=Discord Phoenix
+EOF
 
-    # Show last log line for progress feedback
-    LAST_LINE=$(tail -1 "$LOG_FILE" 2>/dev/null)
-    if [ -n "$LAST_LINE" ]; then
-        echo "  $LAST_LINE"
-    fi
+    # Copy patched .desktop to target location
+    cp /tmp/discord_phoenix.desktop "$desktop_file" && echo "  Patched: $(basename "$desktop_file")"
+    rm -f /tmp/discord_phoenix.desktop
+}
 
-    sleep 3
-    WAITED=$((WAITED + 3))
+# Search for Discord .desktop files in standard locations
+DESKTOP_DIRS=(
+    "$HOME/.local/share/applications"
+    "/usr/local/share/applications"
+    "/usr/share/applications"
+)
+
+FOUND_ANY=0
+for d in "${DESKTOP_DIRS[@]}"; do
+    if [ -d "$d" ]; then
+        for f in "$d"/discord*.desktop; do
+            [ -f "$f" ] || continue
+            FOUND_ANY=1
+            echo "Found: $f"
+            patch_desktop_file "$f"
+        done
+    fi
 done
 
-if [ "$UPDATED" -eq 0 ]; then
-    echo "Warning: 'Bootstrap complete' not detected within 180 seconds."
-    echo "Proceeding with patch anyway."
+if [ "$FOUND_ANY" -eq 0 ]; then
+    echo "  No Discord .desktop shortcuts found."
 fi
 
-# Close Discord Canary
-echo "Closing Discord Canary..."
-kill "$DISCORD_PID" 2>/dev/null || true
-sleep 2
-# Force kill if still running
-kill -9 "$DISCORD_PID" 2>/dev/null || true
-# Also pkill to ensure all related processes are closed
-pkill -f "DiscordCanary" 2>/dev/null || true
-pkill -f "discord-phoenix" 2>/dev/null || true
-echo "Discord Canary closed."
-
-# Clean up log file
-rm -f "$LOG_FILE"
+echo ""
 
 # ---------------------------------------------------------------------------
-# Step 3: Run patch_phoenix_linux.py (without kill again)
+# Step 4: Launch Discord Phoenix with LD_PRELOAD
 # ---------------------------------------------------------------------------
 echo ""
-echo "Running binary patch..."
-$PY patch_phoenix_linux.py --no-kill "$@"
-EXITCODE=$?
-if [ $EXITCODE -ne 0 ]; then
-    echo "Binary patch failed (exit code $EXITCODE)."
-    exit $EXITCODE
-fi
-echo "Binary patch completed."
-
+echo "Launching Discord Phoenix with gate bypass..."
+echo "Binary: $PHOENIX_BIN"
+echo "Patch lib: $PATCH_LIB"
 echo ""
-echo "=============================================="
-echo "DONE! Discord Phoenix is ready to use."
-echo "Launch Discord Phoenix via Discord Canary launcher."
-echo "=============================================="
+
+exec env LD_PRELOAD="$PATCH_LIB" "$PHOENIX_BIN" "$@"

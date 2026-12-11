@@ -4,7 +4,7 @@
 
 # Discord Phoenix Patch (Linux)
 
-Bypass the Discord Phoenix access gate (native Rust client on Linux) and force the launcher to open Phoenix. No Wine needed — native ELF patch.
+Bypass the Discord Phoenix access gate (native Rust client on Linux) using LD_PRELOAD — **no binary modification, survives Discord updates**.
 
 ![platform](https://img.shields.io/badge/platform-Linux-green) ![python](https://img.shields.io/badge/Python-3.8%2B-3776AB)
 
@@ -19,54 +19,71 @@ The lock is **client-side**: the server accepts the connection fine (logs show g
 ## What This Script Does
 
 1. **Auto-detect** the Phoenix build directory (`~/.config/discordcanary/phoenix-*/`)
-2. **Auto-backup** — `discord-phoenix` binary backed up to `.orig`, and `launcher_settings.toml` backed up to `.bak` (only once)
-3. **Dynamically patch the gate** — finds the string `desktop_access_gate_blocked`, traces its xref, locates the `is_access_gate_blocked` function, and replaces its first bytes with `xor eax,eax; ret` (always returns "not blocked"). **No hardcoded offsets** — works across builds.
-4. **Changes launcher config** — `launcher_settings.toml`: `distribution = "app"` → `"phoenix"` so the launcher always opens Phoenix.
-5. **Copies icon** — copies `discord.png` from project folder to config dir automatically.
-6. **Patches `.desktop` shortcuts** — updates `Exec` to the patched binary, `Icon` to `discord.png`, `Name` to "Discord Phoenix", and creates a new "Discord Phoenix.desktop" shortcut.
+2. **Set launcher_settings.toml** → `distribution = "phoenix"` so launcher opens Phoenix
+3. **Fix handoff.toml** — prevent Discord from switching back to app due to access gate
+4. **Copy `discord.png` icon** to config dir
+5. **Launch Phoenix with LD_PRELOAD** — loads `libphoenix_patch.so` which scans memory at runtime and bypasses ALL `is_access_gate_blocked` checks by patching `jne` → `jmp` in memory
+
+## How It Works
+
+Instead of patching the binary file on disk (which gets overwritten on every Discord update), this script uses **LD_PRELOAD** to load a small shared library (`libphoenix_patch.so`) into Phoenix's memory space at startup. The library scans `.text` section for the access gate check pattern (`cmp dword [reg+0x118], 3` followed by `jne`) and patches `jne` → `jmp` in memory.
+
+**This means:**
+- The binary `.exe` file is **never modified** on disk
+- Discord updates won't wipe the patch
+- Just run `./patch.sh` again after any Discord update
 
 ## Usage
 
 ```bash
-# Show what would be done (recommended first)
-python3 patch_phoenix_linux.py --dry-run
-
-# Run the full automatic patch (recommended)
+# Run the patch (automatically handles everything)
 ./patch.sh
+
+# Or run Phoenix directly with LD_PRELOAD:
+LD_PRELOAD=/path/to/libphoenix_patch.so /home/modz/.config/discordcanary/phoenix-*/bin/discord-phoenix
 ```
 
 ## After Patch
 
-Launch Discord Phoenix directly:
+**IMPORTANT: Do NOT launch via Discord Canary** — the Electron launcher has its own access gate check and will show "No Access" even after patching.
+
+Instead, launch Discord Phoenix **directly**:
 
 ```bash
+# Option 1: Use the patch script (recommended)
+./patch.sh
+
+# Option 2: Run directly
 /home/modz/.config/discordcanary/phoenix-*/bin/discord-phoenix
 ```
 
-Or open Discord Canary — the launcher will now open Phoenix by default.
-
 ## Revert
 
-```bash
-# Restore original binary
-cp ~/.config/discordcanary/phoenix-*/bin/discord-phoenix.orig \
-   ~/.config/discordcanary/phoenix-*/bin/discord-phoenix
+Since the binary is never modified on disk, there's nothing to revert on the binary side. Just stop using `patch.sh` and launch Discord normally if you want to revert:
 
+```bash
 # Restore launcher settings
 cp ~/.config/discordcanary/launcher_settings.toml.bak \
    ~/.config/discordcanary/launcher_settings.toml
+
+# Restore handoff.toml
+cp ~/.config/discordcanary/install-state/handoff.toml.bak \
+   ~/.config/discordcanary/install-state/handoff.toml
 ```
 
 ## Important Notes
 
-- **Every Discord Phoenix update overwrites the binary and removes the patch.** Run this script again after each update.
-- If the script reports `gate: NOT found`, the function structure changed in the new build and the script needs remapping.
+- **Survives Discord updates** — the binary is never modified, so updates won't remove the patch. Just run `./patch.sh` again after any update.
+- **Do not launch via Discord Canary** — the Electron launcher (`app-1.0.2572/DiscordCanary`) has its own separate gate check. Always launch Phoenix directly using `./patch.sh`.
+- **modes**: Works on Linux x86-64 only.
 - Modifying the Discord client may violate **Discord Terms of Service**. Use at your own risk. Not affiliated with Discord Inc.
 
 ## Files in Repo
 
 | File | Description |
 |------|-------------|
-| `patch_phoenix_linux.py` | Main patch script (native ELF, Python 3.8+) |
+| `patch_phoenix.c` | LD_PRELOAD patch source (C) |
+| `libphoenix_patch.so` | Compiled shared library |
 | `patch.sh` | Automatic launcher (fully automated workflow) |
 | `README.md` | This documentation |
+| `discord-phoenix.png` | Icon for shortcuts |
